@@ -1,5 +1,4 @@
 import os
-from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import httpx
@@ -21,17 +20,71 @@ def _same_origin(url1: str, url2: str) -> bool:
     return (p1.scheme, p1.netloc) == (p2.scheme, p2.netloc)
 
 
-# Headers that should NOT be forwarded when following redirects to external domains.
-# These are API-specific headers that can interfere with S3 presigned URL signatures.
-HEADERS_TO_STRIP_ON_REDIRECT = {'content-type', 'accept'}
-
-
 # rdmclient needs to support uploading large (>GB) files, so
 # the timeout period can be set using the OSF_CLIENT_TIMEOUT environment variable.
 DEFAULT_TIMEOUT = httpx.Timeout(
     _parse_timeout(os.environ.get('OSF_CLIENT_TIMEOUT', ''), default=30.0),
     read=None
 )
+
+
+class _SafeRedirectStream:
+    """Async context manager for streaming with safe external redirect handling.
+
+    When following redirects to external domains (e.g., S3), API-specific headers
+    are stripped to avoid breaking presigned URL signatures.
+    """
+
+    def __init__(self, session, method, url, args, kwargs):
+        self._session = session
+        self._method = method
+        self._url = url
+        self._args = args
+        self._kwargs = kwargs
+        self._stream_context = None
+        self._external_client = None
+        self._external_stream_context = None
+
+    async def __aenter__(self):
+        kwargs_no_redirect = self._kwargs.copy()
+        kwargs_no_redirect.pop('follow_redirects', None)
+
+        # Use parent's stream method
+        self._stream_context = super(OSFSession, self._session).stream(
+            self._method, self._url, *self._args,
+            follow_redirects=False, **kwargs_no_redirect
+        )
+        response = await self._stream_context.__aenter__()
+
+        # Check for external redirect
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get('location')
+            if location and not _same_origin(str(response.url), location):
+                # Close the original stream first
+                await self._stream_context.__aexit__(None, None, None)
+                self._stream_context = None
+
+                # Follow external redirect with minimal headers
+                clean_headers = {
+                    'User-Agent': self._session.headers.get('User-Agent', 'osfclient v0.0.1'),
+                    'Accept-Charset': self._session.headers.get('Accept-Charset', 'utf-8'),
+                }
+                self._external_client = httpx.AsyncClient(timeout=self._session._timeout)
+                await self._external_client.__aenter__()
+                self._external_stream_context = self._external_client.stream(
+                    'GET', location, headers=clean_headers
+                )
+                return await self._external_stream_context.__aenter__()
+
+        return response
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._external_stream_context:
+            await self._external_stream_context.__aexit__(exc_type, exc_val, exc_tb)
+        if self._external_client:
+            await self._external_client.__aexit__(exc_type, exc_val, exc_tb)
+        if self._stream_context:
+            await self._stream_context.__aexit__(exc_type, exc_val, exc_tb)
 
 
 class OSFSession(httpx.AsyncClient):
@@ -78,45 +131,7 @@ class OSFSession(httpx.AsyncClient):
         we must not forward Content-Type and Accept headers because they would
         break S3's presigned URL signature validation.
         """
-        return self._stream_with_safe_redirect(method, url, *args, **kwargs)
-
-    @asynccontextmanager
-    async def _stream_with_safe_redirect(self, method, url, *args, **kwargs):
-        """Stream with redirect handling that strips API headers for external domains."""
-        # Don't auto-follow redirects; we'll handle them manually
-        kwargs_no_redirect = kwargs.copy()
-        kwargs_no_redirect.pop('follow_redirects', None)
-
-        async with super(OSFSession, self).stream(
-            method, url, *args, follow_redirects=False, **kwargs_no_redirect
-        ) as response:
-            # Check if this is a redirect to an external domain
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get('location')
-                if location and not _same_origin(str(response.url), location):
-                    # External redirect - follow with minimal headers
-                    async with self._follow_external_redirect(location) as external_response:
-                        yield external_response
-                    return
-
-            # Not a redirect or same-origin redirect - yield response as-is
-            yield response
-
-    @asynccontextmanager
-    async def _follow_external_redirect(self, url: str):
-        """Follow a redirect to an external domain with minimal headers.
-
-        Only sends headers that won't interfere with presigned URL signatures.
-        """
-        # Create a clean client without API-specific headers
-        clean_headers = {
-            'User-Agent': self.headers.get('User-Agent', 'osfclient v0.0.1'),
-            'Accept-Charset': self.headers.get('Accept-Charset', 'utf-8'),
-        }
-
-        async with httpx.AsyncClient(timeout=self._timeout) as clean_client:
-            async with clean_client.stream('GET', url, headers=clean_headers) as response:
-                yield response
+        return _SafeRedirectStream(self, method, url, args, kwargs)
 
     async def get(self, url, *args, **kwargs):
         kwargs_ = self.modify_kwargs(kwargs)
